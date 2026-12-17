@@ -1,0 +1,81 @@
+/*
+ * CodXis Top Tintas — estilos isolados (prefixo codxis-tt-).
+ * Coluna "Forma Pagto." na tabela de Pedidos de Venda.
+ */
+
+th.codxis-tt-th {
+  position: relative;
+  width: 150px;
+  vertical-align: middle;
+}
+
+th.codxis-tt-th .codxis-tt-filtro {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* Barrinha de progresso discreta sob o campo enquanto busca (mensagem no title). */
+th.codxis-tt-th--carregando::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, transparent, #0f6cbd, transparent);
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: codxis-tt-progresso 1.1s linear infinite;
+}
+
+@keyframes codxis-tt-progresso {
+  from {
+    background-position: -50% 0;
+  }
+  to {
+    background-position: 150% 0;
+  }
+}
+
+td.codxis-tt-td {
+  vertical-align: middle;
+  line-height: 1.3;
+}
+
+.codxis-tt-forma {
+  display: inline-block;
+  margin: 1px 4px 1px 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #e8eef7;
+  color: #1f2a44;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: normal;
+}
+
+/* Pedido ainda não finalizado: cobrança registrada, mas não "finalizado em". */
+.codxis-tt-forma--prevista {
+  background: transparent;
+  color: #6b7280;
+  border: 1px dashed #c3cad5;
+  font-weight: 500;
+}
+
+.codxis-tt-vazio {
+  color: #9aa3af;
+}
+
+.codxis-tt-vazio--erro {
+  color: #b42318;
+  font-weight: 700;
+}
+
+.codxis-tt-vazio--carregando {
+  color: #0f6cbd;
+}
+
+tr.codxis-tt-linha-oculta {
+  display: none !important;
+}

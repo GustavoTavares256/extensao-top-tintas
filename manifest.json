@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "CodXis Top Tintas",
+  "version": "1.0.0",
+  "description": "Mostra a forma de pagamento de cada pedido na listagem de Pedidos de Venda do CodXis.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://web.codxis.api.br/sistema/pages/privado/faturamento/pedidoVenda/select*"
+      ],
+      "js": [
+        "utils/dom.js",
+        "content/observer.js",
+        "content/faces.js",
+        "content/pagamentos.js",
+        "content/coluna.js",
+        "content/content.js"
+      ],
+      "css": ["styles/extension.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
