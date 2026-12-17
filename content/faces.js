@@ -1,20 +1,25 @@
 /*
  * Acesso de leitura ao JSF/PrimeFaces da tela Pedidos de Venda.
  *
- * As consultas NÃO usam a view que o usuário está vendo: a extensão abre uma
- * segunda view da mesma página (GET) e envia as pesquisas nela. O bean da tela
- * é @ViewScoped, então filtros e paginação da tela do usuário não mudam
- * (validado: consultar na view de fundo não altera a paginação da view visível).
+ * As consultas NÃO usam a view que o usuário está vendo: a extensão abre
+ * views extras da mesma página (GET) e pesquisa nelas. O bean da tela é
+ * @ViewScoped, então filtros e paginação da tela do usuário não mudam.
+ *
+ * Desempenho (medido): abrir uma view ~650 ms / 2 MB; uma consulta ~400 ms.
+ * Por isso as views ficam guardadas no sessionStorage e são reaproveitadas
+ * (continuam válidas após recarregar a página), e as consultas rodam em
+ * paralelo, uma por view.
  */
 (() => {
   const Log = globalThis.CodXisLog;
-  const { esperar } = globalThis.CodXisDom;
 
   const FORM_ID = 'form';
   const TABELA_ID = 'form:datatablePedidoVenda';
   const CAMPO_FORMA = 'form:tabView:formaPagamento_input';
-  const PAUSA_ENTRE_REQUISICOES = 250; // ms — não sobrecarregar o servidor
+  const CAMPO_EMPRESA = 'formTopBar:empresas_input';
+  const ROTULO_EMPRESA = 'formTopBar:empresas_label';
   const LIMITE_PAGINAS = 100;
+  const CHAVE_VIEWS = 'codxis-tt:views:';
 
   class ErroFaces extends Error {
     constructor(mensagem, { status = 0, viewInvalida = false } = {}) {
@@ -24,7 +29,12 @@
     }
   }
 
-  let viewFundo = null; // { viewState, botaoId }
+  // Identifica a empresa logada (o usuário pode trocar de empresa na barra do topo).
+  function empresaAtual() {
+    const select = document.getElementById(CAMPO_EMPRESA);
+    if (select && select.value) return select.value;
+    return (document.getElementById(ROTULO_EMPRESA)?.textContent || '').trim();
+  }
 
   // "jakarta.faces" (Faces 4) ou "javax.faces" (versões antigas).
   function prefixoFaces(raiz = document) {
@@ -65,9 +75,31 @@
     return { acao: form.action, prefixo: prefixoFaces(), campos };
   }
 
-  async function abrirViewFundo() {
-    const url = location.href.split('#')[0];
-    const resposta = await fetch(url, { credentials: 'same-origin' });
+  // ---------- Pool de views de segundo plano ----------
+
+  const chaveViews = () => CHAVE_VIEWS + empresaAtual();
+
+  function lerViewsSalvas() {
+    try {
+      const salvas = JSON.parse(sessionStorage.getItem(chaveViews()) || '[]');
+      return Array.isArray(salvas) ? salvas : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function salvarViews(views) {
+    try {
+      sessionStorage.setItem(chaveViews(), JSON.stringify(views.map((v) => v || null)));
+    } catch {
+      /* sessionStorage cheio/indisponível: segue sem reaproveitar */
+    }
+  }
+
+  const pool = { views: lerViewsSalvas(), abrindo: new Map() };
+
+  async function abrirView() {
+    const resposta = await fetch(location.href.split('#')[0], { credentials: 'same-origin' });
     if (!resposta.ok) {
       throw new ErroFaces(`Servidor respondeu ${resposta.status} ao abrir a consulta.`, {
         status: resposta.status
@@ -80,16 +112,35 @@
     if (!viewState || !botao || !doc.getElementById(TABELA_ID)) {
       throw new ErroFaces('Não foi possível abrir a consulta em segundo plano (sessão expirada?).');
     }
-    viewFundo = { viewState, botaoId: botao.id };
-    Log.debug('View de segundo plano aberta');
+    return { viewState, botaoId: botao.id };
   }
 
-  function descartarViewFundo() {
-    viewFundo = null;
+  /** View do slot i (reaproveitada ou aberta agora). */
+  async function obterView(i) {
+    if (pool.views[i]) return pool.views[i];
+    if (!pool.abrindo.has(i)) {
+      pool.abrindo.set(
+        i,
+        abrirView()
+          .then((view) => {
+            pool.views[i] = view;
+            salvarViews(pool.views);
+            return view;
+          })
+          .finally(() => pool.abrindo.delete(i))
+      );
+    }
+    return pool.abrindo.get(i);
   }
 
-  async function enviar(base, params) {
-    await esperar(PAUSA_ENTRE_REQUISICOES);
+  function descartarView(i) {
+    pool.views[i] = null;
+    salvarViews(pool.views);
+  }
+
+  // ---------- Requisições ----------
+
+  async function enviar(base, view, params) {
     const resposta = await fetch(base.acao, {
       method: 'POST',
       credentials: 'same-origin',
@@ -108,10 +159,11 @@
     if (xml.querySelector('parsererror')) throw new ErroFaces('Resposta inválida do servidor.', { viewInvalida: true });
     if (xml.querySelector('error, redirect')) throw new ErroFaces('Consulta expirada no servidor.', { viewInvalida: true });
 
-    const vs = [...xml.querySelectorAll('update')].find((u) => /ViewState/.test(u.getAttribute('id') || ''));
-    if (vs && viewFundo) viewFundo.viewState = vs.textContent;
+    const atualizacoes = [...xml.querySelectorAll('update')];
+    const vs = atualizacoes.find((u) => /ViewState/.test(u.getAttribute('id') || ''));
+    if (vs) view.viewState = vs.textContent;
 
-    const tabela = [...xml.querySelectorAll('update')].find((u) => u.getAttribute('id') === TABELA_ID);
+    const tabela = atualizacoes.find((u) => u.getAttribute('id') === TABELA_ID);
     if (!tabela) throw new ErroFaces('Resposta sem a tabela de pedidos.', { viewInvalida: true });
     return tabela.textContent;
   }
@@ -128,23 +180,23 @@
     return m ? Number(m[1]) : null;
   };
 
-  function paramsConsultar(base, valorForma) {
+  function paramsConsultar(base, view, valorForma) {
     const p = new URLSearchParams();
     const pf = base.prefixo;
     p.append(`${pf}.partial.ajax`, 'true');
-    p.append(`${pf}.source`, viewFundo.botaoId);
+    p.append(`${pf}.source`, view.botaoId);
     p.append(`${pf}.partial.execute`, '@all');
     p.append(`${pf}.partial.render`, TABELA_ID);
-    p.append(viewFundo.botaoId, viewFundo.botaoId);
+    p.append(view.botaoId, view.botaoId);
     for (const [nome, valor] of base.campos) {
-      if (nome === `${pf}.ViewState`) p.append(nome, viewFundo.viewState);
+      if (nome === `${pf}.ViewState`) p.append(nome, view.viewState);
       else if (nome === CAMPO_FORMA) p.append(nome, valorForma);
       else p.append(nome, valor);
     }
     return p;
   }
 
-  function paramsPaginar(base, primeiro, linhas) {
+  function paramsPaginar(base, view, primeiro, linhas) {
     const pf = base.prefixo;
     return new URLSearchParams([
       [`${pf}.partial.ajax`, 'true'],
@@ -157,19 +209,12 @@
       [`${TABELA_ID}_skipChildren`, 'true'],
       [`${TABELA_ID}_encodeFeature`, 'true'],
       [`${TABELA_ID}_selection`, ''],
-      [`${pf}.ViewState`, viewFundo.viewState]
+      [`${pf}.ViewState`, view.viewState]
     ]);
   }
 
-  /**
-   * Executa "Consultar" na view de fundo com os filtros da fotografia e a forma
-   * de pagamento informada ('' = sem filtro de forma), percorrendo todas as
-   * páginas. Retorna os ids internos (data-rk) dos pedidos encontrados.
-   */
-  async function consultar(base, valorForma, cancelado) {
-    if (!viewFundo) await abrirViewFundo();
-
-    const html = await enviar(base, paramsConsultar(base, valorForma));
+  async function consultarNaView(base, view, valorForma, cancelado) {
+    const html = await enviar(base, view, paramsConsultar(base, view, valorForma));
     const chaves = extrairChaves(html);
     const total = numeroDe(html, 'rowCount') ?? chaves.length;
     const porPagina = numeroDe(html, 'rows') || 100;
@@ -177,7 +222,7 @@
     let paginas = 0;
     while (chaves.length < total && paginas < LIMITE_PAGINAS) {
       if (cancelado()) return chaves;
-      const proxima = extrairChaves(await enviar(base, paramsPaginar(base, chaves.length, porPagina)));
+      const proxima = extrairChaves(await enviar(base, view, paramsPaginar(base, view, chaves.length, porPagina)));
       if (!proxima.length) break;
       chaves.push(...proxima);
       paginas += 1;
@@ -186,13 +231,29 @@
     return chaves;
   }
 
+  /**
+   * Executa "Consultar" na view do slot informado, com os filtros da fotografia
+   * e a forma de pagamento ('' = sem filtro de forma), percorrendo todas as
+   * páginas. Se a view tiver expirado, abre outra e tenta uma vez mais.
+   * Retorna os ids internos (data-rk) dos pedidos encontrados.
+   */
+  async function consultar(base, slot, valorForma, cancelado) {
+    try {
+      return await consultarNaView(base, await obterView(slot), valorForma, cancelado);
+    } catch (e) {
+      if (!e.viewInvalida) throw e;
+      descartarView(slot);
+      return consultarNaView(base, await obterView(slot), valorForma, cancelado);
+    }
+  }
+
   globalThis.CodXisFaces = {
     ErroFaces,
     TABELA_ID,
     CAMPO_FORMA,
+    empresaAtual,
     lerFormasDePagamento,
     fotografarFiltros,
-    consultar,
-    descartarViewFundo
+    consultar
   };
 })();

@@ -2,11 +2,12 @@
  * Orquestração: observa a tabela de pedidos, dispara a varredura de formas de
  * pagamento quando a listagem muda e redesenha a coluna.
  *
- * Quando varrer:
- *  - a tabela inteira foi recriada (carregamento da página ou botão Consultar);
- *  - aparecem pedidos que a última varredura não conhecia (ex.: filtro de
- *    coluna limpo), com intervalo mínimo entre varreduras automáticas.
- * A paginação reaproveita o resultado: a varredura já cobre todas as páginas.
+ * - O resultado fica guardado por sessão (sessionStorage, por empresa): ao
+ *   voltar para a tela a coluna aparece na hora, e a varredura só confirma/
+ *   completa em segundo plano.
+ * - Varre quando a tabela inteira é recriada (carregamento ou Consultar) e
+ *   quando aparecem pedidos desconhecidos (com intervalo mínimo).
+ * - Paginação e filtros de coluna reaproveitam o resultado.
  */
 (() => {
   const Log = globalThis.CodXisLog;
@@ -16,14 +17,14 @@
   const Observer = globalThis.CodXisObserver;
 
   const INTERVALO_MINIMO_AUTO = 5000; // ms entre varreduras disparadas por pedidos novos
+  const CHAVE_CACHE = 'codxis-tt:formas:';
+  const LIMITE_CACHE = 20000; // pedidos guardados por empresa
 
   const estado = {
-    formasPorPedido: new Map(),
-    universo: new Set(),
+    formasPorPedido: new Map(), // data-rk -> [formas] ([] = pedido conhecido sem forma)
     naoLocalizados: new Set(),
     tabela: null,
     carregando: false,
-    mensagem: '',
     erro: '',
     bloqueado: false,
     filtro: '',
@@ -31,9 +32,46 @@
     ultimaVarredura: 0
   };
 
+  // ---------- Cache da sessão ----------
+
+  const chaveCache = () => CHAVE_CACHE + Faces.empresaAtual();
+
+  function carregarCache() {
+    try {
+      const dados = JSON.parse(sessionStorage.getItem(chaveCache()) || '{}');
+      estado.formasPorPedido = new Map(Object.entries(dados).filter(([, v]) => Array.isArray(v)));
+    } catch {
+      estado.formasPorPedido = new Map();
+    }
+  }
+
+  function salvarCache() {
+    try {
+      let entradas = [...estado.formasPorPedido];
+      if (entradas.length > LIMITE_CACHE) entradas = entradas.slice(-LIMITE_CACHE);
+      sessionStorage.setItem(chaveCache(), JSON.stringify(Object.fromEntries(entradas)));
+    } catch {
+      /* sessionStorage cheio/indisponível: segue só em memória */
+    }
+  }
+
+  // ---------- Varredura ----------
+
   function aoFiltrar(valor) {
     estado.filtro = valor;
     atualizar();
+  }
+
+  function aplicarResultado({ formasPorPedido, universo }) {
+    for (const rk of universo) {
+      // Remove e reinsere para manter os mais recentes no fim (limite do cache).
+      estado.formasPorPedido.delete(rk);
+      estado.formasPorPedido.set(rk, formasPorPedido.get(rk) || []);
+    }
+    for (const [rk, formas] of formasPorPedido) {
+      if (!universo.has(rk)) estado.formasPorPedido.set(rk, formas);
+    }
+    salvarCache();
   }
 
   async function varrer(motivo) {
@@ -41,43 +79,27 @@
     estado.geracao += 1;
     if (estado.carregando) return; // a varredura em andamento recomeça com a nova geração
     estado.carregando = true;
-    estado.erro = '';
     Log.debug('Varredura iniciada:', motivo);
+    const inicio = performance.now();
 
-    let tentouNovaView = false;
     try {
       for (;;) {
         const geracao = estado.geracao;
         const cancelado = () => estado.geracao !== geracao;
         try {
-          estado.mensagem = 'Buscando formas de pagamento…';
-          atualizar();
-          const resultado = await Pagamentos.varrer({
-            cancelado,
-            aoProgresso: (atual, total) => {
-              estado.mensagem = `Buscando formas de pagamento… ${atual}/${total}`;
-              atualizar();
-            }
-          });
+          const resultado = await Pagamentos.varrer({ cancelado });
           if (cancelado()) continue;
-          estado.formasPorPedido = resultado.formasPorPedido;
-          estado.universo = resultado.universo;
+          aplicarResultado(resultado);
           estado.naoLocalizados = new Set();
-          estado.mensagem = '';
+          estado.erro = '';
+          Log.debug(`Varredura concluída em ${Math.round(performance.now() - inicio)} ms`);
           break;
         } catch (e) {
           if (e instanceof Pagamentos.Cancelado || cancelado()) continue;
-          if (e.viewInvalida && !tentouNovaView) {
-            // View de fundo expirou: abre outra uma única vez e tenta de novo.
-            tentouNovaView = true;
-            Faces.descartarViewFundo();
-            continue;
-          }
           if (e.status === 403 || e.status === 401) estado.bloqueado = true;
           estado.erro = `Forma de pagamento indisponível: ${e.message}${
             estado.bloqueado ? ' Recarregue a página para tentar novamente.' : ''
           }`;
-          estado.mensagem = estado.erro;
           Log.warn(estado.erro);
           break;
         }
@@ -96,7 +118,8 @@
     const visiveis = Coluna.renderizar(ctx, estado, aoFiltrar);
 
     if (ctx.tabela !== estado.tabela) {
-      // Tabela recriada pelo ERP (página carregada ou Consultar).
+      // Tabela recriada pelo ERP (página carregada ou Consultar): atualiza em
+      // segundo plano; o que já está no cache aparece na hora.
       estado.tabela = ctx.tabela;
       estado.naoLocalizados = new Set();
       varrer('tabela renderizada');
@@ -104,11 +127,11 @@
     }
 
     if (estado.carregando || estado.bloqueado) return;
-    const faltando = visiveis.filter((rk) => !estado.universo.has(rk) && !estado.naoLocalizados.has(rk));
+    const faltando = visiveis.filter((rk) => !estado.formasPorPedido.has(rk) && !estado.naoLocalizados.has(rk));
     if (!faltando.length) return;
 
     if (Date.now() - estado.ultimaVarredura < INTERVALO_MINIMO_AUTO) {
-      // Evita laço: marca como não localizados; serão tentados no próximo Consultar.
+      // Evita laço: ficam em branco até o próximo Consultar.
       faltando.forEach((rk) => estado.naoLocalizados.add(rk));
       return;
     }
@@ -117,6 +140,7 @@
 
   function iniciar() {
     Log.debug('Extensão iniciada em', location.pathname);
+    carregarCache();
     atualizar();
     Observer.start(atualizar);
   }

@@ -1,8 +1,12 @@
 /*
  * Coluna "Forma Pagto." na tabela de Pedidos de Venda, logo após Vendedor.
  *
- * - Colunas do ERP localizadas pelo sufixo do id do <th> (":num", ":vendedor",
- *   ":situacaoatual"), não pela posição.
+ * Visual nativo: o <th> e os <td> copiam classes/largura da coluna Vendedor e
+ * o conteúdo é texto simples, como nas demais colunas. Sem informação, a
+ * célula fica em branco (mesmo comportamento da coluna Validade).
+ *
+ * - Colunas do ERP localizadas pelo sufixo do id do <th> (":vendedor"), não
+ *   pela posição.
  * - Cada linha é ligada ao pedido pelo data-rk (id interno do PrimeFaces).
  * - Só altera o DOM quando o conteúdo muda (data-codxis-tt-assinatura), para
  *   não criar laço com o MutationObserver e não duplicar elementos.
@@ -16,6 +20,10 @@
   const CLASSE_OCULTA = 'codxis-tt-linha-oculta';
   const ATTR_ASSINATURA = 'data-codxis-tt-assinatura';
   const ROTULO = 'Forma Pagto.';
+  // Classes do PrimeFaces que ligam ordenação/filtro do próprio ERP: não copiar.
+  const CLASSES_PF_FUNCIONAIS = ['ui-sortable-column', 'ui-filter-column', 'ui-state-active', 'ui-column-filter'];
+
+  const ehDaExtensao = (el) => el.classList.contains(CLASSE_TH) || el.classList.contains(CLASSE_TD);
 
   function localizar() {
     const tabela = document.getElementById(Faces.TABELA_ID);
@@ -24,13 +32,18 @@
     const corpo = document.getElementById(`${Faces.TABELA_ID}_data`);
     if (!linhaCabecalho || !corpo) return null;
 
-    // Índices calculados só com as colunas do ERP (sem a coluna da extensão).
-    const ths = [...linhaCabecalho.children].filter((th) => !th.classList.contains(CLASSE_TH));
-    const indice = (sufixo) => ths.findIndex((th) => (th.id || '').endsWith(sufixo));
-    const idx = { num: indice(':num'), vendedor: indice(':vendedor'), situacao: indice(':situacaoatual') };
-    if (idx.vendedor < 0) return null;
+    // Índice calculado só com as colunas do ERP (sem a coluna da extensão).
+    const ths = [...linhaCabecalho.children].filter((th) => !ehDaExtensao(th));
+    const idxVendedor = ths.findIndex((th) => (th.id || '').endsWith(':vendedor'));
+    if (idxVendedor < 0) return null;
 
-    return { tabela, linhaCabecalho, corpo, thVendedor: ths[idx.vendedor], idx };
+    return { tabela, linhaCabecalho, corpo, thVendedor: ths[idxVendedor], idxVendedor };
+  }
+
+  function copiarClasses(origem, destino) {
+    origem.classList.forEach((c) => {
+      if (!CLASSES_PF_FUNCIONAIS.includes(c)) destino.classList.add(c);
+    });
   }
 
   function garantirCabecalho(ctx, aoFiltrar) {
@@ -38,21 +51,18 @@
     if (th) return th;
 
     th = document.createElement('th');
-    th.className = `ui-state-default ${CLASSE_TH}`;
+    copiarClasses(ctx.thVendedor, th);
+    th.classList.add(CLASSE_TH);
     th.setAttribute('role', 'columnheader');
     th.setAttribute('scope', 'col');
+    const largura = ctx.thVendedor.style.width;
+    if (largura) th.style.width = largura;
 
     const campo = document.createElement('input');
     campo.type = 'text';
-    campo.className = 'codxis-tt-filtro';
-    // Mesmo visual dos campos das outras colunas, sem a classe que o PrimeFaces
-    // usa para ligar o filtro dele (este filtro é só da extensão).
     const modelo = ctx.thVendedor.querySelector('input');
-    if (modelo) {
-      modelo.classList.forEach((c) => {
-        if (c !== 'ui-column-filter') campo.classList.add(c);
-      });
-    }
+    if (modelo) copiarClasses(modelo, campo);
+    campo.classList.add('codxis-tt-filtro');
     campo.placeholder = ROTULO;
     campo.setAttribute('aria-label', 'Filtrar por forma de pagamento');
     campo.autocomplete = 'off';
@@ -67,9 +77,8 @@
     return th;
   }
 
-  function atualizarCabecalho(th, { carregando, mensagem, filtro }) {
-    th.classList.toggle('codxis-tt-th--carregando', Boolean(carregando));
-    if (th.title !== (mensagem || '')) th.title = mensagem || '';
+  function atualizarCabecalho(th, { filtro, erro }) {
+    if (th.title !== (erro || '')) th.title = erro || '';
     const campo = th.querySelector('input');
     if (campo && document.activeElement !== campo && campo.value !== filtro) campo.value = filtro;
   }
@@ -77,73 +86,31 @@
   function celulaDa(tr, ctx) {
     let td = tr.querySelector(`:scope > td.${CLASSE_TD}`);
     if (td) return td;
-    const tdVendedor = [...tr.children].filter((c) => !c.classList.contains(CLASSE_TD))[ctx.idx.vendedor];
+    const tdVendedor = [...tr.children].filter((c) => !ehDaExtensao(c))[ctx.idxVendedor];
     if (!tdVendedor) return null;
     td = document.createElement('td');
-    td.className = CLASSE_TD;
+    copiarClasses(tdVendedor, td);
+    td.classList.add(CLASSE_TD);
     td.setAttribute('role', 'gridcell');
     tdVendedor.after(td);
     return td;
   }
 
-  function textoSituacao(tr, ctx) {
-    if (ctx.idx.situacao < 0) return '';
-    const td = [...tr.children].filter((c) => !c.classList.contains(CLASSE_TD))[ctx.idx.situacao];
-    if (!td) return '';
-    const el = td.querySelector('.texto-personalizado, .badge-personalizado') || td;
-    return el.textContent.replace(/\s+/g, ' ').trim();
-  }
-
-  function desenhar(td, info) {
-    const assinatura = JSON.stringify(info);
+  function desenhar(td, formas) {
+    const assinatura = formas.join('|');
     if (td.getAttribute(ATTR_ASSINATURA) === assinatura) return;
     td.setAttribute(ATTR_ASSINATURA, assinatura);
-    td.replaceChildren();
-    td.title = info.titulo || '';
-
-    if (info.formas && info.formas.length) {
-      for (const forma of info.formas) {
-        const chip = document.createElement('span');
-        chip.className = 'codxis-tt-forma' + (info.prevista ? ' codxis-tt-forma--prevista' : '');
-        chip.textContent = forma;
-        td.append(chip);
-      }
-      return;
-    }
-    const vazio = document.createElement('span');
-    vazio.className = `codxis-tt-vazio codxis-tt-vazio--${info.tipo}`;
-    vazio.textContent = info.texto;
-    td.append(vazio);
+    // Texto simples, uma forma por linha (como o ERP mostra Data/Hora).
+    const partes = [];
+    formas.forEach((f, i) => {
+      if (i) partes.push(document.createElement('br'));
+      partes.push(document.createTextNode(f));
+    });
+    td.replaceChildren(...partes);
   }
 
-  // Decide o que mostrar para um pedido a partir do resultado da varredura.
-  function infoDoPedido(rk, situacao, estado) {
-    const formas = estado.formasPorPedido.get(rk);
-    if (formas && formas.length) {
-      const finalizado = /finaliz/.test(normalizar(situacao));
-      return {
-        formas,
-        prevista: !finalizado,
-        titulo: finalizado
-          ? `Finalizado em: ${formas.join(' + ')}`
-          : `Cobrança registrada no pedido (${situacao || 'situação não identificada'}): ${formas.join(' + ')}`
-      };
-    }
-    if (estado.universo.has(rk)) {
-      return { tipo: 'sem', texto: '—', titulo: 'Pedido sem forma de pagamento registrada na cobrança.' };
-    }
-    if (estado.erro) return { tipo: 'erro', texto: '!', titulo: estado.erro };
-    if (estado.carregando) return { tipo: 'carregando', texto: '…', titulo: 'Buscando forma de pagamento…' };
-    return {
-      tipo: 'desconhecido',
-      texto: '?',
-      titulo: 'Pedido não localizado na última consulta. Clique em Consultar para atualizar.'
-    };
-  }
-
-  function aplicarFiltro(tr, info, termo) {
-    let mostrar = true;
-    if (termo) mostrar = Boolean(info.formas && info.formas.some((f) => normalizar(f).includes(termo)));
+  function aplicarFiltro(tr, formas, termo) {
+    const mostrar = !termo || formas.some((f) => normalizar(f).includes(termo));
     if (tr.classList.contains(CLASSE_OCULTA) === mostrar) tr.classList.toggle(CLASSE_OCULTA, !mostrar);
   }
 
@@ -164,9 +131,9 @@
       const td = celulaDa(tr, ctx);
       if (!rk || !td) continue;
       chaves.push(rk);
-      const info = infoDoPedido(rk, textoSituacao(tr, ctx), estado);
-      desenhar(td, info);
-      aplicarFiltro(tr, info, termo);
+      const formas = estado.formasPorPedido.get(rk) || [];
+      desenhar(td, formas);
+      aplicarFiltro(tr, formas, termo);
     }
     return chaves;
   }

@@ -22,21 +22,28 @@ Não altera o sistema: só lê dados e acrescenta a coluna na tela.
 
 ## Como funciona
 
-1. Ao carregar a tela (ou ao clicar **Consultar**), a extensão abre em segundo
-   plano uma **segunda view** da mesma página (GET) — as consultas são feitas
-   nela, então os filtros e a paginação da tela do usuário **não mudam**.
-2. Com os filtros atuais da tela, faz 1 consulta por forma de pagamento
-   (+ páginas, se houver mais de 100) e 1 consulta sem forma (universo).
-   Pausa de 250 ms entre requisições. ~7 s para 13 formas / 111 pedidos.
-3. Monta `data-rk → [formas]` e preenche a coluna:
-   - **Finalizado** → etiqueta preenchida (ex.: `DINHEIRO`, `PAGAMENTO INSTANTÂNEO (PIX)`).
-   - **Em aberto/Cancelado** → etiqueta tracejada (cobrança registrada, ainda não finalizada).
-   - **—** → pedido sem forma de pagamento na cobrança.
-   - **…** buscando · **?** não localizado (clique Consultar) · **!** erro (detalhe no *title*).
+1. As consultas rodam em **views extras** da mesma página, abertas em segundo
+   plano (GET). Os filtros e a paginação da tela do usuário **não mudam**.
+   As views ficam guardadas no `sessionStorage` (por empresa) e são
+   reaproveitadas: continuam válidas depois de recarregar a página.
+2. Com os filtros atuais da tela, faz 1 consulta sem forma (universo) + 1 por
+   forma de pagamento, **4 em paralelo** (uma por view).
+3. Monta `data-rk → [formas]`, guarda no `sessionStorage` (por empresa) e
+   preenche a coluna em **texto simples**, com as classes e a largura da
+   coluna Vendedor (visual do próprio ERP). Mais de uma forma = uma por linha.
+   Pedido sem forma de pagamento = célula em branco (como a coluna Validade).
 4. Paginação e filtros de coluna reaproveitam o resultado (sem novas consultas).
    Pedidos desconhecidos que surgirem disparam nova varredura (no máx. 1 a cada 5 s).
 5. O campo no cabeçalho filtra as linhas da página pela forma digitada
    (sem acento/maiúsculas: `pix`, `cartao`, `dinheiro`).
+
+### Tempos medidos (111 pedidos, 13 formas)
+
+| Situação | Tempo |
+|---|---|
+| Voltar à tela / recarregar (cache da sessão) | coluna preenchida em ~6 ms; confirmação em ~1 s |
+| Clicar em Consultar | ~1 s |
+| Primeira vez na sessão (abre as 4 views) | ~3 s |
 
 ## Estrutura
 
@@ -45,10 +52,10 @@ extensao-top-tintas/
 ├── manifest.json        # só na URL de Pedidos de Venda (select)
 ├── content/
 │   ├── observer.js      # MutationObserver com debounce (300 ms)
-│   ├── faces.js         # view de fundo + requisições JSF/PrimeFaces (somente leitura)
-│   ├── pagamentos.js    # varredura: forma de pagamento por pedido
+│   ├── faces.js         # pool de views de fundo + requisições JSF (somente leitura)
+│   ├── pagamentos.js    # varredura paralela: forma de pagamento por pedido
 │   ├── coluna.js        # cabeçalho, células, filtro (sem duplicar)
-│   └── content.js       # orquestração (quando varrer, estado, erros)
+│   └── content.js       # orquestração (cache da sessão, quando varrer, erros)
 ├── styles/extension.css # prefixo codxis-tt-
 └── utils/dom.js         # CodXisLog + utilitários
 ```
@@ -65,18 +72,18 @@ Logs detalhados no Console (aba do CodXis, contexto da extensão):
 
 ## Ajuste fino (se o CodXis mudar)
 
-- `content/faces.js`: `TABELA_ID`, `CAMPO_FORMA`, `PAUSA_ENTRE_REQUISICOES`;
+- `content/faces.js`: `TABELA_ID`, `CAMPO_FORMA`, `CAMPO_EMPRESA`;
   o botão **Consultar** é achado pelo texto + AJAX que renderiza a tabela.
-- `content/coluna.js`: colunas localizadas por sufixo de id (`:vendedor`,
-  `:num`, `:situacaoatual`).
+- `content/pagamentos.js`: `PARALELO` (consultas simultâneas, padrão 4).
+- `content/coluna.js`: coluna localizada pelo sufixo de id `:vendedor`.
 
 ## Limitações
 
 - Usa o filtro do servidor: cada **Consultar** gera ~14 requisições extras em
-  segundo plano. Se o servidor responder 401/403, a extensão para e mostra `!`
-  até a página ser recarregada (não insiste).
-- Pedidos em aberto mostram a cobrança já registrada (tracejada), que pode
-  mudar até a finalização.
+  segundo plano (4 por vez). Se o servidor responder 401/403, a extensão para
+  (detalhe no *title* do cabeçalho e no Console) até a página ser recarregada.
+- Pedidos em aberto mostram a cobrança já registrada, que pode mudar até a
+  finalização (a coluna Situação ao lado indica o estado).
 
 ## Segurança
 
